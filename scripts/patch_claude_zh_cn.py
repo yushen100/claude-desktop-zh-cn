@@ -862,7 +862,53 @@ var R={},K;
 for(K in M)if(Object.prototype.hasOwnProperty.call(M,K))R[M[K]]=K;
 var EN=/(\d+(?:\.\d+)?\s*[KMG])\s+context window/i;
 var ZH=/(\d+(?:\.\d+)?\s*[KMG])\s+(?:上下文窗口|上下文視窗)/;
+var ML={};
 var initialZh=null;
+function isClaudeId(id){
+  return /^claude-/i.test(id)||/^(?:honly-)?[a-z]+-v\d+/i.test(id);
+}
+function collectModelLabels(state){
+  var b=state&&state.bootstrapBundle,cfg=b&&b.modelSelectorConfig;
+  if(!Array.isArray(cfg))return false;
+  var base={},i,j,models,m,id,name;
+  for(i=0;i<cfg.length;i++){
+    models=cfg[i]&&cfg[i].models;
+    if(!Array.isArray(models))continue;
+    for(j=0;j<models.length;j++){
+      m=models[j];
+      if(!m||typeof m.id!=="string"||typeof m.name!=="string")continue;
+      id=m.id.replace(/\[1m\]$/i,"");
+      name=m.name.trim();
+      if(!id||!name||name===id||isClaudeId(id))continue;
+      if(!has(base,id))base[id]=name;
+    }
+  }
+  var next={},k,nk;
+  for(k in base)if(has(base,k)){
+    next[k]=base[k];
+    nk=k+"[1m]";
+    next[nk]=/1M$/.test(base[k])?base[k]:base[k]+" 1M";
+  }
+  ML=next;
+  return true;
+}
+var mlBound=false;
+function initModelLabels(){
+  if(mlBound)return;
+  try{
+    var api=g["claude.settings"]&&g["claude.settings"].Custom3pSetup;
+    var store=api&&api.bootstrapStateStore;
+    if(!store)return;
+    mlBound=true;
+    var onUpdate=function(state){if(collectModelLabels(state)&&typeof rescan==="function")rescan()};
+    if(store.onStateChange)try{store.onStateChange(onUpdate)}catch(e){}
+    var hadSync=false;
+    if(store.getStateSync)try{hadSync=collectModelLabels(store.getStateSync())}catch(e){}
+    if(store.getState&&store.getState().then)store.getState().then(function(s){
+      if(collectModelLabels(s)&&!hadSync&&typeof rescan==="function")rescan();
+    },function(){});
+  }catch(e){}
+}
 function isZh(){
   try{var s=localStorage.getItem("spa:locale");if(s)return /^zh/i.test(s)}catch(e){}
   var l=document.documentElement.lang;
@@ -882,7 +928,8 @@ function one(n){
   var s=n.nodeValue,t=s.trim();
   if(!t)return;
   var r;
-  if(isZh()){
+  if(has(ML,t)){r=ML[t];}
+  else if(isZh()){
     if(t.toLowerCase().indexOf("context window")>=0&&EN.test(t)){r=t.replace(EN,"$1 "+L);}
     else{var k=norm(t);if(has(M,k))r=M[k];}
   }else{
@@ -911,7 +958,7 @@ new MutationObserver(function(ms){
 new MutationObserver(rescan).observe(document.documentElement,{attributes:true,attributeFilter:["lang"]});
 window.addEventListener("storage",function(e){if(!e.key||e.key==="spa:locale")rescan()});
 var api=g["claude.hybrid"]&&g["claude.hybrid"].DesktopIntl;
-function boot(){rescan()}
+function boot(){initModelLabels();rescan()}
 if(api&&api.getInitialLocale){
   try{api.getInitialLocale().then(function(r){
     var l=r&&(r.locale||r.language);
@@ -1438,7 +1485,11 @@ def finalize_frontend_target(app: Path, target: dict[str, Any]) -> None:
         data = temporary.read_bytes()
         _header_size, _header_string, header = read_asar_header(data, temporary)
         paths = {relative for relative, _entry in walk_asar_entries(header)}
-        has_i18n = "i18n/en-US.json" in paths
+        # Claude Desktop 19.56994+ 不再随包附带 i18n/en-US.json（英文即源文案，
+        # 包内只发布已翻译语种的词表），只要存在任意一份 i18n 词表即可确认是前端包。
+        has_i18n = any(
+            path.startswith("i18n/") and path.endswith(".json") for path in paths
+        )
         has_bundle = any(re.search(r"(^|/)assets/(?:[^/]+/)?index-[^/]+\.js$", path) for path in paths)
         if not (has_i18n and has_bundle):
             raise SystemExit("重新打包后的 ion-dist.asar 未通过结构校验。")
@@ -1631,25 +1682,37 @@ def merge_frontend_locale(
     config = get_language_config(lang_code)
     source = app / FRONTEND_I18N_REL / "en-US.json"
     target = app / FRONTEND_I18N_REL / f"{target_locale}.json"
-    require_file(source)
     require_file(config["frontend_translation"])
 
-    en = load_json(source)
     zh_pack = load_json(config["frontend_translation"])
-    if not isinstance(en, dict) or not isinstance(zh_pack, dict):
+    if not isinstance(zh_pack, dict):
         raise SystemExit("Unsupported frontend i18n JSON shape.")
 
-    merged: dict[str, Any] = {}
-    translated = 0
-    fallback = 0
-    for key, value in en.items():
-        if key in zh_pack:
-            merged[key] = zh_pack[key]
-            if zh_pack[key] != value:
-                translated += 1
-        else:
-            merged[key] = value
-            fallback += 1
+    if source.is_file():
+        en = load_json(source)
+        if not isinstance(en, dict):
+            raise SystemExit("Unsupported frontend i18n JSON shape.")
+        merged: dict[str, Any] = {}
+        translated = 0
+        fallback = 0
+        for key, value in en.items():
+            if key in zh_pack:
+                merged[key] = zh_pack[key]
+                if zh_pack[key] != value:
+                    translated += 1
+            else:
+                merged[key] = value
+                fallback += 1
+        extra = len(set(zh_pack) - set(en))
+    else:
+        # Claude Desktop 19.56994+ 不再随包附带 i18n/en-US.json：英文就是源码文案，
+        # 包内只发布已翻译语种的词表。此时直接把项目词表作为目标语种词表写入。
+        merged = {
+            key: value for key, value in zh_pack.items() if isinstance(value, str) and value.strip()
+        }
+        translated = len(merged)
+        fallback = 0
+        extra = 0
 
     # 部分消息只以 defaultMessage 出现在 JS bundle 中，en-US 词表里没有对应 id。
     # 它们无法通过上面的按键合并进入词表，需要在合并后单独注入当前语言词表。
@@ -1665,7 +1728,6 @@ def merge_frontend_locale(
         print(f"Injected {js_added} JS-only frontend messages into {target_locale}")
 
     save_json(target, merged)
-    extra = len(set(zh_pack) - set(en))
     print(f"Installed frontend {target_locale}: {translated} translated, {fallback} fallback, {extra} extra old keys ignored")
     return translated, fallback, extra
 
